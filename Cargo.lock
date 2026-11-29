@@ -821,7 +821,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "plamo-tr"
 version = "0.1.0"
-source = "git+https://github.com/conao3/rust-plamo-tr#49413cab1665f2b5ed161bd354c5eb7261d0b14f"
+source = "git+https://github.com/conao3/rust-plamo-tr#a8ebe3f2235743c4845ab9a38b7c17db5ffecd0e"
 dependencies = [
  "anyhow",
  "clap",
