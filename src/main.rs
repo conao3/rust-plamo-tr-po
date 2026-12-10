@@ -182,6 +182,24 @@ fn acceptable(source: &str, translation: &str, format: Format) -> bool {
         && (format == Format::Plain || tag_signature(source) == tag_signature(translation))
 }
 
+fn preserve_edge_whitespace(source: &str, translation: &str) -> String {
+    let trimmed = translation.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let leading_len = source.len() - source.trim_start().len();
+    let leading = &source[..leading_len];
+    let rest = &source[leading_len..];
+    let trailing_len = rest.len() - rest.trim_end().len();
+    let trailing = &rest[rest.len() - trailing_len..];
+    format!("{leading}{trimmed}{trailing}")
+}
+
+fn finalize_translation(source: &str, raw: &str, format: Format) -> Option<String> {
+    let translation = preserve_edge_whitespace(source, raw);
+    acceptable(source, &translation, format).then_some(translation)
+}
+
 fn translate_one_batch(
     translator: &Translator,
     texts: &[&str],
@@ -192,10 +210,7 @@ fn translate_one_batch(
         return Ok(texts
             .iter()
             .zip(translations)
-            .map(|(text, translation)| {
-                let translation = translation.trim().to_string();
-                acceptable(text, &translation, options.format).then_some(translation)
-            })
+            .map(|(text, translation)| finalize_translation(text, &translation, options.format))
             .collect());
     }
     let protected: Vec<Protected> = texts.iter().map(|text| protect(text)).collect();
@@ -207,7 +222,7 @@ fn translate_one_batch(
         .zip(translations)
         .map(|((text, protected), translation)| {
             let restored = protected.restore(translation.trim())?;
-            acceptable(text, &restored, options.format).then_some(restored)
+            finalize_translation(text, &restored, options.format)
         })
         .collect())
 }
@@ -540,5 +555,26 @@ mod tests {
         let texts: Vec<String> = ["aaaa", "bb", "cccc", "d", "e"].map(String::from).into();
         let sizes: Vec<usize> = batches(texts, 3, 6).iter().map(Vec::len).collect();
         assert_eq!(sizes, [2, 3]);
+    }
+
+    #[test]
+    fn keeps_trailing_newline_of_msgid() {
+        assert_eq!(
+            finalize_translation("Hello\n", "こんにちは", Format::Plain).as_deref(),
+            Some("こんにちは\n")
+        );
+        assert_eq!(
+            finalize_translation("Hello\n", "こんにちは\n\n", Format::Plain).as_deref(),
+            Some("こんにちは\n")
+        );
+        assert_eq!(
+            finalize_translation("\n  Hello\n", "こんにちは", Format::Plain).as_deref(),
+            Some("\n  こんにちは\n")
+        );
+        assert_eq!(
+            finalize_translation("<b>Hello</b>\n", "<b>こんにちは</b>", Format::Html).as_deref(),
+            Some("<b>こんにちは</b>\n")
+        );
+        assert_eq!(finalize_translation("Hello\n", "   ", Format::Plain), None);
     }
 }

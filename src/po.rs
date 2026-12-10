@@ -11,6 +11,7 @@ pub const MACHINE_COMMENT: &str = "# Machine-translated by PLaMo Translate.";
 
 pub struct PoFile {
     entries: Vec<Entry>,
+    line_ending: &'static str,
 }
 
 pub struct Entry {
@@ -29,6 +30,10 @@ pub enum State {
 
 impl PoFile {
     pub fn parse(text: &str) -> Result<Self> {
+        let line_ending = match text.find('\n') {
+            Some(pos) if pos > 0 && text.as_bytes()[pos - 1] == b'\r' => "\r\n",
+            _ => "\n",
+        };
         let mut entries = Vec::new();
         let mut lines = Vec::new();
         for line in text.lines() {
@@ -48,7 +53,10 @@ impl PoFile {
         for entry in &entries {
             entry.check()?;
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            line_ending,
+        })
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -69,13 +77,14 @@ impl PoFile {
     }
 
     pub fn to_text(&self) -> String {
+        let entry_separator = format!("{}{}", self.line_ending, self.line_ending);
         let mut text = self
             .entries
             .iter()
-            .map(|entry| entry.lines.join("\n"))
+            .map(|entry| entry.lines.join(self.line_ending))
             .collect::<Vec<_>>()
-            .join("\n\n");
-        text.push('\n');
+            .join(&entry_separator);
+        text.push_str(self.line_ending);
         text
     }
 }
@@ -123,7 +132,12 @@ impl Entry {
                     .iter()
                     .map(|l| l.as_str()),
             )
-            .map(|quoted| unescape(quoted.trim().trim_matches('"')))
+            .map(|quoted| {
+                let inner = quoted.trim();
+                let inner = inner.strip_prefix('"').unwrap_or(inner);
+                let inner = inner.strip_suffix('"').unwrap_or(inner);
+                unescape(inner)
+            })
             .collect()
     }
 
@@ -337,5 +351,22 @@ msgstr "古い訳"
             po.to_text(),
             format!("{MACHINE_COMMENT}\nmsgid \"New\"\nmsgstr \"新しい\"\n")
         );
+    }
+
+    #[test]
+    fn decodes_trailing_escaped_quote() {
+        let po = PoFile::parse(
+            "msgid \"Say \\\"hi\\\"\"\nmsgstr \"\"\n\nmsgid \"\"\n\"First line \"\n\"end \\\"quote\\\"\"\nmsgstr \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(po.entries()[0].msgid(), "Say \"hi\"");
+        assert_eq!(po.entries()[1].msgid(), "First line end \"quote\"");
+    }
+
+    #[test]
+    fn keeps_crlf_byte_for_byte() {
+        let crlf = SAMPLE.replace('\n', "\r\n");
+        let po = PoFile::parse(&crlf).unwrap();
+        assert_eq!(po.to_text(), crlf);
     }
 }
