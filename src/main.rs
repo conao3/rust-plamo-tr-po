@@ -1,16 +1,19 @@
+mod catalog;
 mod error;
 mod grammar;
 mod output;
+mod placeholders;
 mod po;
 mod protect;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use plamo_tr::api::{Auth, Format, Options, Translator};
 use plamo_tr::lang::{Direction, parse_language, resolve};
@@ -18,8 +21,10 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::catalog::Catalog;
 use crate::output::{OutputFormat, Response};
-use crate::po::{PoFile, State};
+use crate::placeholders::FormatChecks;
+use crate::po::State;
 use crate::protect::{Protected, protect};
 
 #[derive(Parser)]
@@ -53,6 +58,31 @@ enum PoFileCommand {
     /// Progress goes to stderr
     #[command(name = "translate-po-files")]
     TranslatePoFiles(Box<TranslatePoFilesArgs>),
+    /// Validate and count entries without signing in, translating, or writing files
+    #[command(name = "check-po-files")]
+    CheckPoFiles(CheckPoFilesArgs),
+}
+
+#[derive(Args)]
+struct CheckPoFilesArgs {
+    /// PO files to check (space-separated)
+    #[arg(long, num_args = 1.., required = true)]
+    po_files: Vec<PathBuf>,
+
+    /// Return an error if any active entry has an empty translation, including a plural form
+    #[arg(long)]
+    fail_on_untranslated: bool,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct CheckPoFilesOutput {
+    po_files: Vec<String>,
+    translated_entry_count: usize,
+    untranslated_entry_count: usize,
+    fuzzy_entry_count: usize,
+    plural_entry_count: usize,
+    obsolete_block_count: usize,
 }
 
 #[derive(Args)]
@@ -167,18 +197,25 @@ struct Target {
     entry: usize,
 }
 
-fn tag_signature(text: &str) -> Vec<String> {
-    let tag = Regex::new(r"<(/?)([A-Za-z][A-Za-z0-9-]*)").expect("valid regex");
-    let mut tags: Vec<String> = tag
-        .captures_iter(text)
-        .map(|c| format!("{}{}", &c[1], c[2].to_ascii_lowercase()))
-        .collect();
+#[derive(Default)]
+struct Pending {
+    entries: Vec<Target>,
+    checks: FormatChecks,
+}
+
+fn tag_signature(text: &str) -> Vec<&str> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"</?[A-Za-z][A-Za-z0-9:-]*(?:[^<'">]|"[^"]*"|'[^']*')*>"#)
+            .expect("valid tag regex")
+    });
+    let mut tags: Vec<&str> = TAG.find_iter(text).map(|tag| tag.as_str()).collect();
     tags.sort();
     tags
 }
 
 fn acceptable(source: &str, translation: &str, format: Format) -> bool {
     !translation.trim().is_empty()
+        && !translation.contains('\0')
         && (format == Format::Plain || tag_signature(source) == tag_signature(translation))
 }
 
@@ -201,65 +238,66 @@ fn finalize_translation(source: &str, raw: &str, format: Format) -> Option<Strin
 }
 
 fn translate_one_batch(
-    translator: &Translator,
-    texts: &[&str],
-    options: &Options,
+    translate: &impl Fn(&[&str]) -> Result<Vec<String>>,
+    inputs: &[(&str, FormatChecks)],
+    format: Format,
 ) -> Result<Vec<Option<String>>> {
-    if options.format == Format::Plain {
-        let translations = translator.translate_batch(texts, options)?;
-        return Ok(texts
-            .iter()
-            .zip(translations)
-            .map(|(text, translation)| finalize_translation(text, &translation, options.format))
-            .collect());
-    }
-    let protected: Vec<Protected> = texts.iter().map(|text| protect(text)).collect();
-    let masked: Vec<&str> = protected.iter().map(|p| p.text.as_str()).collect();
-    let translations = translator.translate_batch(&masked, options)?;
-    Ok(texts
+    let protected: Option<Vec<Protected>> =
+        (format == Format::Html).then(|| inputs.iter().map(|(text, _)| protect(text)).collect());
+    let texts: Vec<&str> = match &protected {
+        Some(protected) => protected.iter().map(|value| value.text.as_str()).collect(),
+        None => inputs.iter().map(|(text, _)| *text).collect(),
+    };
+    let translations = translate(&texts)?;
+    ensure!(
+        translations.len() == inputs.len(),
+        "translator returned a different number of results"
+    );
+    Ok(inputs
         .iter()
-        .zip(&protected)
         .zip(translations)
-        .map(|((text, protected), translation)| {
-            let restored = protected.restore(translation.trim())?;
-            finalize_translation(text, &restored, options.format)
+        .enumerate()
+        .map(|(index, ((source, checks), raw))| {
+            let raw = match &protected {
+                Some(protected) => protected[index].restore(raw.trim())?,
+                None => raw,
+            };
+            let translation = finalize_translation(source, &raw, format)?;
+            checks.accepts(source, &translation).then_some(translation)
         })
         .collect())
 }
 
 fn translate_texts(
-    translator: &Translator,
-    texts: &[&str],
-    options: &Options,
+    translate: &impl Fn(&[&str]) -> Result<Vec<String>>,
+    inputs: &[(&str, FormatChecks)],
+    format: Format,
 ) -> Vec<(String, Option<String>)> {
-    let mut results = Vec::with_capacity(texts.len());
-    match translate_one_batch(translator, texts, options) {
+    let mut results = Vec::with_capacity(inputs.len());
+    match translate_one_batch(translate, inputs, format) {
         Ok(translations) => {
-            for (text, translation) in texts.iter().zip(translations) {
+            for (&input, translation) in inputs.iter().zip(translations) {
                 match translation {
-                    Some(translation) => results.push((text.to_string(), Some(translation))),
-                    None if texts.len() > 1 => {
-                        results.extend(translate_texts(translator, &[text], options));
+                    Some(translation) => results.push((input.0.to_string(), Some(translation))),
+                    None if inputs.len() > 1 => {
+                        results.extend(translate_texts(translate, &[input], format));
                     }
                     None => {
-                        eprintln!("rejected translation of: {text}");
-                        results.push((text.to_string(), None));
+                        eprintln!("rejected a translation that did not preserve the source format");
+                        results.push((input.0.to_string(), None));
                     }
                 }
             }
         }
-        Err(error) if texts.len() > 1 => {
-            eprintln!(
-                "batch of {} failed: {error:#}; retrying one by one",
-                texts.len()
-            );
-            for text in texts {
-                results.extend(translate_texts(translator, &[text], options));
+        Err(_) if inputs.len() > 1 => {
+            eprintln!("batch of {} failed; retrying one by one", inputs.len());
+            for &input in inputs {
+                results.extend(translate_texts(translate, &[input], format));
             }
         }
-        Err(error) => {
-            eprintln!("failed to translate: {text}: {error:#}", text = texts[0]);
-            results.push((texts[0].to_string(), None));
+        Err(_) => {
+            eprintln!("failed to translate one msgid");
+            results.extend(inputs.iter().map(|(text, _)| (text.to_string(), None)));
         }
     }
     results
@@ -284,10 +322,56 @@ fn batches(texts: Vec<String>, size: usize, chars: usize) -> VecDeque<Vec<String
     batches
 }
 
-fn save(path: &Path, file: &PoFile) -> Result<()> {
-    let temporary = path.with_extension("po.tmp");
-    std::fs::write(&temporary, file.to_text())?;
-    std::fs::rename(&temporary, path).with_context(|| format!("failed to write {}", path.display()))
+fn load_catalogs(paths: &[PathBuf]) -> Result<Vec<Catalog>> {
+    let mut seen = HashSet::new();
+    paths
+        .iter()
+        .map(|path| {
+            let catalog = Catalog::open(path).map_err(|error| {
+                target_error(format!("failed to load {}: {error:#}", path.display()))
+            })?;
+            let metadata = std::fs::metadata(&catalog.path).map_err(|error| {
+                target_error(format!("failed to inspect {}: {error}", path.display()))
+            })?;
+            if !seen.insert((metadata.dev(), metadata.ino())) {
+                return Err(target_error(format!(
+                    "{} refers to a PO file already listed",
+                    path.display()
+                )));
+            }
+            Ok(catalog)
+        })
+        .collect()
+}
+
+fn check_po_files(args: &CheckPoFilesArgs) -> Result<CheckPoFilesOutput> {
+    let mut output = CheckPoFilesOutput {
+        po_files: args
+            .po_files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+        ..CheckPoFilesOutput::default()
+    };
+    for catalog in load_catalogs(&args.po_files)? {
+        for entry in catalog.po.entries() {
+            match entry.state() {
+                State::Header | State::Trivia => continue,
+                State::Obsolete => {
+                    output.obsolete_block_count += 1;
+                    continue;
+                }
+                State::Plural => output.plural_entry_count += 1,
+                _ => {}
+            }
+            let fuzzy = entry.has_flag("fuzzy");
+            let untranslated = entry.has_empty_translation();
+            output.fuzzy_entry_count += usize::from(fuzzy);
+            output.untranslated_entry_count += usize::from(untranslated);
+            output.translated_entry_count += usize::from(!fuzzy && !untranslated);
+        }
+    }
+    Ok(output)
 }
 
 fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOutput> {
@@ -302,24 +386,16 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
         ..TranslatePoFilesOutput::default()
     };
 
-    let mut files = Vec::new();
-    for path in &args.po_files {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| target_error(format!("failed to read {}: {error}", path.display())))?;
-        let file = PoFile::parse(&text).map_err(|error| {
-            target_error(format!("failed to parse {}: {error:#}", path.display()))
-        })?;
-        files.push(file);
-    }
-
-    let mut targets: HashMap<&'static str, HashMap<String, Vec<Target>>> = HashMap::new();
-    let mut order: HashMap<&'static str, Vec<String>> = HashMap::new();
-    for (index, file) in files.iter().enumerate() {
+    let mut files = load_catalogs(&args.po_files)?;
+    let mut targets: HashMap<&'static str, HashMap<String, Pending>> = HashMap::new();
+    let mut order: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for (index, catalog) in files.iter().enumerate() {
+        let file = &catalog.po;
         let target = match (args.target_language, file.language()) {
             (Some(target), _) => target,
-            (None, Some(language)) => parse_language(&language).map_err(|error| {
+            (None, Some(language)) => parse_language(language).map_err(|_| {
                 target_error(format!(
-                    "{}: Language header: {error}",
+                    "{} has an unsupported Language header; pass --target-language",
                     args.po_files[index].display()
                 ))
             })?,
@@ -353,21 +429,30 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
             }
             let msgid = entry.msgid();
             let by_text = targets.entry(target).or_default();
-            if !by_text.contains_key(&msgid) {
-                order.entry(target).or_default().push(msgid.clone());
+            if !by_text.contains_key(msgid) {
+                let position = match order.iter().position(|(language, _)| *language == target) {
+                    Some(position) => position,
+                    None => {
+                        order.push((target, Vec::new()));
+                        order.len() - 1
+                    }
+                };
+                order[position].1.push(msgid.to_owned());
             }
-            by_text.entry(msgid).or_default().push(Target {
+            let pending = by_text.entry(msgid.to_owned()).or_default();
+            pending.checks.include(entry);
+            pending.entries.push(Target {
                 file: index,
                 entry: entry_index,
             });
         }
     }
 
-    output.pending_msgid_count = order.values().map(Vec::len).sum();
+    output.pending_msgid_count = order.iter().map(|(_, texts)| texts.len()).sum();
     output.pending_entry_count = targets
         .values()
         .flat_map(|t| t.values())
-        .map(Vec::len)
+        .map(|target| target.entries.len())
         .sum();
     eprintln!(
         "{} distinct msgids in {} entries to translate; {} entries skipped by --skip-context; {} fuzzy entries with a human translation left as is",
@@ -376,17 +461,12 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
         output.skipped_entry_count,
         output.human_fuzzy_entry_count
     );
-    if args.dry_run || output.pending_msgid_count == 0 {
+    if args.dry_run || args.limit == Some(0) || output.pending_msgid_count == 0 {
         return Ok(output);
     }
 
-    let auth_file = args.auth_file.as_ref().context("auth file is required")?;
-    let auth = Auth::load(auth_file)?;
-    let translator = Translator::sign_in(&auth)
-        .map_err(|error| target_error(format!("PLaMo Translate sign-in failed: {error:#}")))?;
     let mut remaining = args.limit.unwrap_or(usize::MAX);
-    let mut translated = 0;
-    let mut rejected = 0;
+    let mut work = Vec::new();
     for (target, mut texts) in order {
         if remaining == 0 {
             break;
@@ -401,6 +481,17 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
                 target,
             },
         };
+        work.push((direction, texts));
+    }
+
+    let auth_file = args.auth_file.as_ref().context("auth file is required")?;
+    let auth = Auth::load(auth_file).context("could not load the authentication file")?;
+    let translator = Translator::sign_in(&auth)
+        .map_err(|_| target_error("PLaMo Translate sign-in failed".into()))?;
+    let mut translated = 0;
+    let mut rejected = 0;
+    for (direction, texts) in work {
+        let target = direction.target;
         let options = Options {
             direction: &direction,
             format,
@@ -412,7 +503,7 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
         let by_text = &targets[target];
 
         std::thread::scope(|scope| -> Result<()> {
-            for _ in 0..args.jobs {
+            for _ in 0..args.jobs.min(batch_count) {
                 let sender = sender.clone();
                 let queue = &queue;
                 let translator = &translator;
@@ -422,9 +513,13 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
                         let Some(batch) = queue.lock().unwrap().pop_front() else {
                             return;
                         };
-                        let texts: Vec<&str> = batch.iter().map(String::as_str).collect();
+                        let inputs: Vec<_> = batch
+                            .iter()
+                            .map(|text| (text.as_str(), by_text[text].checks))
+                            .collect();
+                        let translate = |texts: &[&str]| translator.translate_batch(texts, options);
                         if sender
-                            .send(translate_texts(translator, &texts, options))
+                            .send(translate_texts(&translate, &inputs, options.format))
                             .is_err()
                         {
                             return;
@@ -445,8 +540,9 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
                         continue;
                     };
                     translated += 1;
-                    for target in &by_text[&text] {
+                    for target in &by_text[&text].entries {
                         files[target.file]
+                            .po
                             .entry_mut(target.entry)
                             .set_machine_translation(&translation);
                         dirty.insert(target.file);
@@ -454,7 +550,7 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
                 }
                 if last_save.elapsed() >= Duration::from_secs(args.save_every) {
                     for &index in &dirty {
-                        save(&args.po_files[index], &files[index])?;
+                        files[index].save()?;
                     }
                     dirty.clear();
                     last_save = Instant::now();
@@ -464,7 +560,7 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
                 }
             }
             for &index in &dirty {
-                save(&args.po_files[index], &files[index])?;
+                files[index].save()?;
             }
             Ok(())
         })?;
@@ -482,9 +578,6 @@ fn run() -> error::Result<()> {
     let mut root = Cli::command();
     root.build();
     let argv = grammar::prepare(&root, std::env::args_os().collect())?;
-    if argv.iter().any(|token| token == "--debug") {
-        eprintln!("debug: argv {:?}", &argv[1..]);
-    }
 
     let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
@@ -495,26 +588,47 @@ fn run() -> error::Result<()> {
         }
     };
 
-    let Command::PoFile(PoFileCommand::TranslatePoFiles(args)) = cli.command;
-    if args.batch_size == 0 || args.jobs == 0 {
-        return Err(error::parameter(
-            "--batch-size and --jobs must be at least 1",
-        ));
+    let Command::PoFile(command) = cli.command;
+    if cli.debug {
+        eprintln!("debug: PO command parsed");
     }
-    if args.auth_file.is_none() && !args.dry_run {
-        return Err(error::parameter(
-            "pass --auth-file or set PLAMO_AUTH_FILE (or use --dry-run)",
-        ));
-    }
-    let value = to_value(&translate_po_files(&args).map_err(classify)?)?;
+    let (title, value, untranslated) = match command {
+        PoFileCommand::TranslatePoFiles(args) => {
+            if args.batch_size == 0 || args.batch_chars == 0 || args.jobs == 0 {
+                return Err(error::parameter(
+                    "--batch-size, --batch-chars, and --jobs must be at least 1",
+                ));
+            }
+            if args.auth_file.is_none() && !args.dry_run && args.limit != Some(0) {
+                return Err(error::parameter(
+                    "pass --auth-file or set PLAMO_AUTH_FILE (or use --dry-run)",
+                ));
+            }
+            (
+                "TranslatePoFiles",
+                to_value(&translate_po_files(&args).map_err(classify)?)?,
+                0,
+            )
+        }
+        PoFileCommand::CheckPoFiles(args) => {
+            let summary = check_po_files(&args).map_err(classify)?;
+            let untranslated = if args.fail_on_untranslated {
+                summary.untranslated_entry_count
+            } else {
+                0
+            };
+            ("CheckPoFiles", to_value(&summary)?, untranslated)
+        }
+    };
     print!(
         "{}",
-        output::render(
-            "TranslatePoFiles",
-            Response { value, text: None },
-            cli.output
-        )?
+        output::render(title, Response { value, text: None }, cli.output)?
     );
+    if untranslated != 0 {
+        return Err(error::target(format!(
+            "{untranslated} active entries have empty translations"
+        )));
+    }
     Ok(())
 }
 
@@ -534,12 +648,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tag_signature_ignores_order_and_attributes() {
+    fn tag_signature_allows_reordering_but_preserves_attributes() {
         assert_eq!(
-            tag_signature(r#"Type <kbd class="kbd">C-x</kbd> in <a href="x.html">Files</a>"#),
-            tag_signature(r#"<a href="x.html">ファイル</a>で<kbd>C-x</kbd>と入力"#)
+            tag_signature(
+                r#"Type <kbd class="kbd">C-x</kbd> in <a title="x > y" href="x.html">Files</a>"#
+            ),
+            tag_signature(
+                r#"<a title="x > y" href="x.html">ファイル</a>で<kbd class="kbd">C-x</kbd>と入力"#
+            )
         );
         assert_ne!(tag_signature("<code>a</code>"), tag_signature("a"));
+        assert_ne!(
+            tag_signature(r#"<a href="x">x</a>"#),
+            tag_signature(r#"<a href="y">x</a>"#)
+        );
     }
 
     #[test]
@@ -548,6 +670,51 @@ mod tests {
         assert!(!acceptable("<b>x</b>", "エックス", Format::Html));
         assert!(acceptable("<b>x</b>", "エックス", Format::Plain));
         assert!(!acceptable("x", "  ", Format::Plain));
+    }
+
+    #[test]
+    fn retries_a_wrong_length_batch_and_keeps_one_result_per_input() {
+        let inputs = [
+            ("one", FormatChecks::default()),
+            ("two", FormatChecks::default()),
+        ];
+        let fake = |texts: &[&str]| match texts {
+            ["one", "two"] => Ok(vec!["wrong-length-response".to_owned()]),
+            ["one"] => Ok(vec!["一".to_owned()]),
+            ["two"] => Ok(Vec::new()),
+            _ => unreachable!(),
+        };
+        let results = translate_texts(&fake, &inputs, Format::Plain);
+        assert_eq!(
+            results,
+            [
+                ("one".to_owned(), Some("一".to_owned())),
+                ("two".to_owned(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn validates_gettext_placeholders_after_restoring_html() {
+        let catalog =
+            crate::po::PoFile::parse("#, c-format\nmsgid \"<code>%s</code>: %d\"\nmsgstr \"\"\n")
+                .unwrap();
+        let mut checks = FormatChecks::default();
+        checks.include(&catalog.entries()[0]);
+        let source = catalog.entries()[0].msgid();
+        let good = |texts: &[&str]| {
+            assert_eq!(texts, ["<x-0/>: %d"]);
+            Ok(vec!["<x-0/> は %d".to_owned()])
+        };
+        let bad = |_: &[&str]| Ok(vec!["<x-0/> は %s".to_owned()]);
+        assert_eq!(
+            translate_one_batch(&good, &[(source, checks)], Format::Html).unwrap(),
+            [Some("<code>%s</code> は %d".to_owned())],
+        );
+        assert_eq!(
+            translate_one_batch(&bad, &[(source, checks)], Format::Html).unwrap(),
+            [None]
+        );
     }
 
     #[test]

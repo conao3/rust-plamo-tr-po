@@ -1,25 +1,34 @@
-//! A minimal PO reader and writer that edits translations in place.
-//!
-//! Every entry is kept as its original lines. Only the `msgstr`, the `fuzzy`
-//! flag, the previous-msgid comments, and the machine translation comment of
-//! entries that receive a new translation are rewritten, so everything else in
-//! the file survives byte for byte.
+//! A line-preserving reader and writer for UTF-8 gettext PO files.
 
-use anyhow::{Result, bail};
+use std::fmt::Write as _;
+use std::ops::Range;
+
+use anyhow::{Context, Result, bail, ensure};
 
 pub const MACHINE_COMMENT: &str = "# Machine-translated by PLaMo Translate.";
 
 pub struct PoFile {
     entries: Vec<Entry>,
-    line_ending: &'static str,
+    fragments: Vec<Fragment>,
+    bom: bool,
+}
+
+enum Fragment {
+    Entry(usize),
+    Separator(String),
 }
 
 pub struct Entry {
     lines: Vec<String>,
+    state: State,
+    msgid: String,
+    msgstr: String,
+    plural_has_empty: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
+    Trivia,
     Header,
     Obsolete,
     Plural,
@@ -30,33 +39,67 @@ pub enum State {
 
 impl PoFile {
     pub fn parse(text: &str) -> Result<Self> {
-        let line_ending = match text.find('\n') {
-            Some(pos) if pos > 0 && text.as_bytes()[pos - 1] == b'\r' => "\r\n",
-            _ => "\n",
+        let mut file = Self {
+            entries: Vec::new(),
+            fragments: Vec::new(),
+            bom: text.starts_with('\u{feff}'),
         };
-        let mut entries = Vec::new();
         let mut lines = Vec::new();
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                if !lines.is_empty() {
-                    entries.push(Entry {
-                        lines: std::mem::take(&mut lines),
-                    });
-                }
-            } else {
-                lines.push(line.to_string());
+        let mut separators = Vec::new();
+        let mut start = 1;
+        let mut has_translation = false;
+        let mut obsolete = false;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for (offset, raw) in text.split_inclusive('\n').enumerate() {
+            let line_number = offset + 1;
+            let line = contents(raw).trim_start();
+            let directive = directive(line).map(|(keyword, _)| keyword);
+            if line.is_empty() {
+                separators.push(raw);
+                continue;
             }
+            let next_obsolete = line.starts_with("#~");
+            let starts_message = matches!(directive, Some(Field::Id | Field::Context));
+            let continues_translation =
+                line.starts_with('"') || matches!(directive, Some(Field::Translation(Some(_))));
+            if (obsolete && (!next_obsolete || !separators.is_empty()))
+                || (has_translation && (starts_message || line.starts_with('#')))
+                || (has_translation && !separators.is_empty() && !continues_translation)
+            {
+                file.push_entry(&mut lines, start)?;
+                has_translation = false;
+                obsolete = false;
+            }
+            if lines.is_empty() {
+                file.push_separators(&mut separators);
+                start = line_number;
+            } else {
+                lines.extend(separators.drain(..).map(str::to_owned));
+            }
+            obsolete |= next_obsolete;
+            has_translation |= matches!(directive, Some(Field::Translation(_)));
+            lines.push(raw.to_owned());
         }
+        file.push_entry(&mut lines, start)?;
+        file.push_separators(&mut separators);
+        Ok(file)
+    }
+
+    fn push_entry(&mut self, lines: &mut Vec<String>, start: usize) -> Result<()> {
         if !lines.is_empty() {
-            entries.push(Entry { lines });
+            let entry = Entry::parse(std::mem::take(lines), start)?;
+            self.fragments.push(Fragment::Entry(self.entries.len()));
+            self.entries.push(entry);
         }
-        for entry in &entries {
-            entry.check()?;
+        Ok(())
+    }
+
+    fn push_separators(&mut self, separators: &mut Vec<&str>) {
+        if !separators.is_empty() {
+            self.fragments
+                .push(Fragment::Separator(separators.concat()));
+            separators.clear();
         }
-        Ok(Self {
-            entries,
-            line_ending,
-        })
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -67,168 +110,389 @@ impl PoFile {
         &mut self.entries[index]
     }
 
-    pub fn language(&self) -> Option<String> {
+    pub fn language(&self) -> Option<&str> {
         let header = self.entries.iter().find(|e| e.state() == State::Header)?;
-        header.msgstr().lines().find_map(|line| {
+        header.msgstr.lines().find_map(|line| {
             line.strip_prefix("Language:")
-                .map(|language| language.trim().to_string())
+                .map(str::trim)
                 .filter(|language| !language.is_empty())
         })
     }
 
     pub fn to_text(&self) -> String {
-        let entry_separator = format!("{}{}", self.line_ending, self.line_ending);
-        let mut text = self
-            .entries
-            .iter()
-            .map(|entry| entry.lines.join(self.line_ending))
-            .collect::<Vec<_>>()
-            .join(&entry_separator);
-        text.push_str(self.line_ending);
+        let mut text = String::new();
+        if self.bom {
+            text.push('\u{feff}');
+        }
+        for fragment in &self.fragments {
+            match fragment {
+                Fragment::Entry(index) => {
+                    for line in &self.entries[*index].lines {
+                        text.push_str(line);
+                    }
+                }
+                Fragment::Separator(separator) => text.push_str(separator),
+            }
+        }
         text
     }
 }
 
+fn ending(line: &str) -> &str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+fn contents(line: &str) -> &str {
+    &line[..line.len() - ending(line).len()]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Context,
+    Id,
+    Plural,
+    Translation(Option<usize>),
+}
+
+fn directive(line: &str) -> Option<(Field, &str)> {
+    let line = line.trim_start();
+    let split = line.find([' ', '\t', '"', '['])?;
+    let rest = line[split..].trim_start();
+    let field = match &line[..split] {
+        "msgctxt" => Field::Context,
+        "msgid" => Field::Id,
+        "msgid_plural" => Field::Plural,
+        "msgstr" => {
+            if let Some(indexed) = rest.strip_prefix('[') {
+                let (number, quoted) = indexed.split_once(']')?;
+                let number = number.trim();
+                if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                return Some((
+                    Field::Translation(Some(number.parse().ok()?)),
+                    quoted.trim_start(),
+                ));
+            }
+            Field::Translation(None)
+        }
+        _ => return None,
+    };
+    Some((field, rest))
+}
+
 impl Entry {
-    fn check(&self) -> Result<()> {
-        if self.is_obsolete() {
-            return Ok(());
+    fn parse(lines: Vec<String>, start: usize) -> Result<Self> {
+        let mut entry = Self {
+            lines,
+            state: State::Trivia,
+            msgid: String::new(),
+            msgstr: String::new(),
+            plural_has_empty: false,
+        };
+        if entry.lines.iter().all(|line| {
+            let line = contents(line).trim_start();
+            line.is_empty() || line.starts_with('#')
+        }) {
+            if entry
+                .lines
+                .iter()
+                .any(|line| contents(line).trim_start().starts_with("#~"))
+            {
+                entry.state = State::Obsolete;
+            }
+            return Ok(entry);
         }
-        let has_msgid = self.field("msgid").is_some();
-        let has_msgstr = self.field("msgstr").is_some() || self.field("msgstr[0]").is_some();
-        if has_msgid != has_msgstr {
-            bail!("malformed PO entry:\n{}", self.lines.join("\n"));
+
+        let mut at = 0;
+        let mut fields = Vec::new();
+        while at < entry.lines.len() {
+            let line = contents(&entry.lines[at]).trim_start();
+            if line.is_empty()
+                || (line.starts_with('#') && !line.starts_with("#~") && fields.is_empty())
+            {
+                at += 1;
+                continue;
+            }
+            let line_number = start + at;
+            let (keyword, quoted) = directive(line)
+                .with_context(|| format!("expected a PO field at line {line_number}"))?;
+            let mut decoded = Vec::new();
+            decode_quoted(quoted, &mut decoded)
+                .with_context(|| format!("invalid PO string at line {line_number}"))?;
+            at += 1;
+            while at < entry.lines.len() {
+                let continuation = contents(&entry.lines[at]).trim_start();
+                if continuation.is_empty() {
+                    at += 1;
+                    continue;
+                }
+                if !continuation.starts_with('"') {
+                    break;
+                }
+                decode_quoted(continuation, &mut decoded)
+                    .with_context(|| format!("invalid PO string at line {}", start + at))?;
+                at += 1;
+            }
+            let decoded = String::from_utf8(decoded)
+                .ok()
+                .with_context(|| format!("PO string is not UTF-8 at line {line_number}"))?;
+            fields.push((keyword, decoded));
         }
-        Ok(())
+
+        let mut fields = fields.into_iter().peekable();
+        let contextual = fields.next_if(|field| field.0 == Field::Context).is_some();
+        entry.msgid = fields
+            .next_if(|field| field.0 == Field::Id)
+            .map(|(_, value)| value)
+            .with_context(|| format!("expected msgid in PO entry starting at line {start}"))?;
+        if let Some((_, plural)) = fields.next_if(|field| field.0 == Field::Plural) {
+            ensure!(
+                !entry.msgid.is_empty() && !plural.is_empty(),
+                "empty plural msgid in PO entry starting at line {start}"
+            );
+            let mut count = 0;
+            for (field, translation) in fields {
+                ensure!(
+                    field == Field::Translation(Some(count)),
+                    "expected msgstr[{count}] in PO entry starting at line {start}"
+                );
+                count += 1;
+                entry.plural_has_empty |= translation.is_empty();
+            }
+            ensure!(
+                count != 0,
+                "missing plural msgstr in PO entry starting at line {start}"
+            );
+            entry.state = State::Plural;
+        } else {
+            entry.msgstr = fields
+                .next_if(|field| field.0 == Field::Translation(None))
+                .map(|(_, value)| value)
+                .with_context(|| format!("expected msgstr in PO entry starting at line {start}"))?;
+            ensure!(
+                fields.next().is_none(),
+                "unexpected field in PO entry starting at line {start}"
+            );
+            entry.state = if !contextual && entry.msgid.is_empty() {
+                State::Header
+            } else if entry.has_flag("fuzzy") && !entry.is_machine_translated() {
+                // Even an empty human-fuzzy entry may have been marked intentionally.
+                State::Fuzzy
+            } else if entry.msgstr.is_empty() {
+                State::Untranslated
+            } else if entry.has_flag("fuzzy") {
+                State::Fuzzy
+            } else {
+                State::Translated
+            };
+        }
+        Ok(entry)
     }
 
-    fn is_obsolete(&self) -> bool {
-        self.lines.iter().all(|line| line.starts_with('#'))
-            && self.lines.iter().any(|line| line.starts_with("#~"))
-    }
-
-    /// The range of lines holding `keyword` and its continuation strings.
-    fn field(&self, keyword: &str) -> Option<std::ops::Range<usize>> {
-        let prefix = format!("{keyword} \"");
+    fn translation_range(&self) -> Range<usize> {
         let start = self
             .lines
             .iter()
-            .position(|line| line.starts_with(&prefix))?;
-        let end = self.lines[start + 1..]
-            .iter()
-            .position(|line| !line.starts_with('"'))
-            .map_or(self.lines.len(), |offset| start + 1 + offset);
-        Some(start..end)
-    }
-
-    fn string(&self, keyword: &str) -> String {
-        let Some(range) = self.field(keyword) else {
-            return String::new();
-        };
-        let first = &self.lines[range.start][keyword.len() + 1..];
-        std::iter::once(first)
-            .chain(
-                self.lines[range.start + 1..range.end]
-                    .iter()
-                    .map(|l| l.as_str()),
-            )
-            .map(|quoted| {
-                let inner = quoted.trim();
-                let inner = inner.strip_prefix('"').unwrap_or(inner);
-                let inner = inner.strip_suffix('"').unwrap_or(inner);
-                unescape(inner)
+            .position(|line| {
+                directive(contents(line))
+                    .is_some_and(|(field, _)| field == Field::Translation(None))
             })
-            .collect()
+            .expect("a translatable entry has a valid msgstr");
+        let mut end = start + 1;
+        for (offset, line) in self.lines[start + 1..].iter().enumerate() {
+            let line = contents(line).trim_start();
+            if line.starts_with('"') {
+                end = start + offset + 2;
+            } else if !line.is_empty() {
+                break;
+            }
+        }
+        start..end
     }
 
-    pub fn msgid(&self) -> String {
-        self.string("msgid")
+    pub fn msgid(&self) -> &str {
+        &self.msgid
     }
 
-    pub fn msgstr(&self) -> String {
-        self.string("msgstr")
-    }
-
-    fn flags(&self) -> Vec<String> {
+    fn flags(&self) -> impl Iterator<Item = &str> {
         self.lines
             .iter()
-            .filter_map(|line| line.strip_prefix("#,"))
+            .filter_map(|line| {
+                let line = contents(line).trim_start();
+                line.strip_prefix("#,").or_else(|| line.strip_prefix("#="))
+            })
             .flat_map(|flags| flags.split(','))
-            .map(|flag| flag.trim().to_string())
+            .map(str::trim)
             .filter(|flag| !flag.is_empty())
-            .collect()
     }
 
-    /// The extracted comments (`#.` lines) without their marker.
+    pub fn has_empty_translation(&self) -> bool {
+        if self.state == State::Plural {
+            self.plural_has_empty
+        } else {
+            self.msgstr.is_empty()
+        }
+    }
+
+    pub fn has_flag(&self, flag: &str) -> bool {
+        self.flags().any(|value| value == flag)
+    }
+
+    /// The extracted comments (marker excluded).
     pub fn extracted_comments(&self) -> impl Iterator<Item = &str> {
         self.lines
             .iter()
-            .filter_map(|line| line.strip_prefix("#."))
+            .filter_map(|line| contents(line).trim_start().strip_prefix("#."))
             .map(str::trim)
     }
 
     pub fn is_machine_translated(&self) -> bool {
-        self.lines.iter().any(|line| line == MACHINE_COMMENT)
+        self.lines
+            .iter()
+            .any(|line| contents(line).trim_start() == MACHINE_COMMENT)
     }
 
     pub fn state(&self) -> State {
-        if self.is_obsolete() {
-            State::Obsolete
-        } else if self.field("msgid_plural").is_some() {
-            State::Plural
-        } else if self.msgid().is_empty() {
-            State::Header
-        } else if self.msgstr().is_empty() {
-            State::Untranslated
-        } else if self.flags().iter().any(|flag| flag == "fuzzy") {
-            State::Fuzzy
-        } else {
-            State::Translated
-        }
+        self.state
     }
 
-    /// Store a machine translation: replace the msgstr, clear `fuzzy` and the
-    /// previous msgid, and mark the entry with [`MACHINE_COMMENT`].
+    /// Replace msgstr, clear only the fuzzy flag and previous-string comments,
+    /// and mark the entry without touching any other lines.
     pub fn set_machine_translation(&mut self, translation: &str) {
-        let range = self.field("msgstr").expect("entry without msgstr");
-        self.lines.splice(range, encode("msgstr", translation));
-
-        let flags: Vec<String> = self
-            .flags()
-            .into_iter()
-            .filter(|flag| flag != "fuzzy")
-            .collect();
-        let flags_at = self.lines.iter().position(|line| line.starts_with("#,"));
-        self.lines.retain(|line| !line.starts_with("#,"));
-        self.lines.retain(|line| !line.starts_with("#|"));
-        if let Some(at) = flags_at
-            && !flags.is_empty()
-        {
-            self.lines.insert(at, format!("#, {}", flags.join(", ")));
+        let range = self.translation_range();
+        let fallback = self
+            .lines
+            .iter()
+            .map(|line| ending(line))
+            .find(|ending| !ending.is_empty())
+            .unwrap_or("\n");
+        let last = ending(&self.lines[range.end - 1]);
+        let eol = ending(&self.lines[range.start]);
+        let eol = if eol.is_empty() { fallback } else { eol };
+        let marker = format!("{MACHINE_COMMENT}{fallback}");
+        let first = contents(&self.lines[range.start]);
+        let indent = &first[..first.len() - first.trim_start().len()];
+        let mut encoded = encode(translation, indent, eol, last);
+        // Keep blank separators between original string fragments even if the
+        // translation uses fewer fragments.
+        for line in self.lines[range.clone()].iter().rev() {
+            if contents(line).trim().is_empty() {
+                encoded.insert(0, line.clone());
+            }
         }
+        self.lines.splice(range, encoded);
+        self.lines.retain_mut(|line| {
+            let trimmed = contents(line).trim_start();
+            if trimmed.starts_with("#|") {
+                return false;
+            }
+            if let Some(flags) = trimmed
+                .strip_prefix("#,")
+                .or_else(|| trimmed.strip_prefix("#="))
+            {
+                let mut found_fuzzy = false;
+                let kept: Vec<_> = flags
+                    .split(',')
+                    .filter(|flag| {
+                        if flag.trim() == "fuzzy" {
+                            found_fuzzy = true;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if found_fuzzy {
+                    if kept.iter().all(|flag| flag.trim().is_empty()) {
+                        return false;
+                    }
+                    let start = contents(line).len() - trimmed.len();
+                    let kept = kept.join(",");
+                    let space = if kept.starts_with([' ', '\t']) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    *line = format!("{}{space}{kept}{}", &line[..start + 2], ending(line));
+                }
+            }
+            true
+        });
         if !self.is_machine_translated() {
-            self.lines.insert(0, MACHINE_COMMENT.to_string());
+            self.lines.insert(0, marker);
         }
+        self.msgstr = translation.to_owned();
+        self.state = State::Translated;
     }
 }
 
-fn unescape(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            result.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => result.push('\n'),
-            Some('t') => result.push('\t'),
-            Some('r') => result.push('\r'),
-            Some(other) => result.push(other),
-            None => result.push('\\'),
+fn decode_quoted(quoted: &str, output: &mut Vec<u8>) -> Result<()> {
+    let mut bytes = quoted.trim_end().bytes().peekable();
+    ensure!(bytes.next() == Some(b'"'), "expected opening quote");
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => {
+                ensure!(
+                    bytes.next().is_none(),
+                    "unexpected text after closing quote"
+                );
+                return Ok(());
+            }
+            b'\\' => {
+                let escaped = match bytes.next().context("incomplete PO escape")? {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    octal @ b'0'..=b'7' => {
+                        let mut value = u16::from(octal - b'0');
+                        for _ in 0..2 {
+                            let Some(digit) = bytes.next_if(|digit| (b'0'..=b'7').contains(digit))
+                            else {
+                                break;
+                            };
+                            value = 8 * value + u16::from(digit - b'0');
+                        }
+                        u8::try_from(value).context("octal PO escape exceeds a byte")?
+                    }
+                    b'x' => {
+                        let mut value = 0u8;
+                        ensure!(
+                            bytes.peek().is_some_and(u8::is_ascii_hexdigit),
+                            "empty hex PO escape"
+                        );
+                        while let Some(digit) = bytes.next_if(u8::is_ascii_hexdigit) {
+                            let digit =
+                                (digit as char).to_digit(16).expect("ASCII hex digit") as u8;
+                            value = value
+                                .checked_mul(16)
+                                .and_then(|value| value.checked_add(digit))
+                                .context("hex PO escape exceeds a byte")?;
+                        }
+                        value
+                    }
+                    _ => bail!("unknown PO escape"),
+                };
+                ensure!(escaped != 0, "NUL is not supported in PO strings");
+                output.push(escaped);
+            }
+            0 => bail!("NUL is not supported in PO strings"),
+            _ => output.push(byte),
         }
     }
-    result
+    bail!("missing closing quote")
 }
 
 fn escape(text: &str) -> String {
@@ -240,26 +504,31 @@ fn escape(text: &str) -> String {
             '\n' => result.push_str("\\n"),
             '\t' => result.push_str("\\t"),
             '\r' => result.push_str("\\r"),
+            other if other.is_ascii_control() => {
+                write!(result, "\\{:03o}", u32::from(other)).expect("writing to String");
+            }
             other => result.push(other),
         }
     }
     result
 }
 
-fn encode(keyword: &str, text: &str) -> Vec<String> {
-    let pieces: Vec<&str> = text.split_inclusive('\n').collect();
-    if pieces.len() <= 1 {
-        return vec![format!("{keyword} \"{}\"", escape(text))];
+fn encode(text: &str, indent: &str, ending: &str, last: &str) -> Vec<String> {
+    let mut pieces = text.split_inclusive('\n').peekable();
+    let first = pieces.next().unwrap_or_default();
+    if pieces.peek().is_none() {
+        return vec![format!("{indent}msgstr \"{}\"{last}", escape(first))];
     }
-    std::iter::once(format!("{keyword} \"\""))
-        .chain(
-            pieces
-                .into_iter()
-                .map(|piece| format!("\"{}\"", escape(piece))),
-        )
-        .collect()
+    let mut lines = vec![format!("{indent}msgstr \"\"{ending}")];
+    for piece in std::iter::once(first).chain(pieces) {
+        lines.push(format!("{indent}\"{}\"{ending}", escape(piece)));
+    }
+    if let Some(line) = lines.last_mut() {
+        line.truncate(line.len() - ending.len());
+        line.push_str(last);
+    }
+    lines
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,7 +569,7 @@ msgstr "古い訳"
                 State::Obsolete
             ]
         );
-        assert_eq!(po.language().as_deref(), Some("ja"));
+        assert_eq!(po.language(), Some("ja"));
         assert_eq!(
             po.entries()[2].msgid(),
             "The <code>default</code> face is used for \"ordinary\" text."
@@ -322,7 +591,11 @@ msgstr "古い訳"
         assert_eq!(entry.state(), State::Translated);
         assert!(entry.is_machine_translated());
         assert_eq!(
-            entry.lines,
+            entry
+                .lines
+                .iter()
+                .map(|line| contents(line))
+                .collect::<Vec<_>>(),
             [
                 MACHINE_COMMENT,
                 "#: Fonts.html:60",
@@ -337,7 +610,7 @@ msgstr "古い訳"
         );
         let reparsed = PoFile::parse(&po.to_text()).unwrap();
         assert_eq!(
-            reparsed.entries()[2].msgstr(),
+            reparsed.entries()[2].msgstr,
             "<code>default</code> フェイスは\n\"通常の\"テキストに使う。"
         );
     }
@@ -361,6 +634,97 @@ msgstr "古い訳"
         .unwrap();
         assert_eq!(po.entries()[0].msgid(), "Say \"hi\"");
         assert_eq!(po.entries()[1].msgid(), "First line end \"quote\"");
+    }
+
+    #[test]
+    fn keeps_bom_mixed_newlines_and_trivia_on_partial_rewrite() {
+        let po_text = concat!(
+            "\u{feff}\r\n \n",
+            "#= c-format, fuzzy\r\n",
+            "\n",
+            "#| msgid \"Old\"\r\n",
+            "msgctxt\t\"menu\"\r\n",
+            "msgid\"Open %s\"\n",
+            "msgstr\t\"\"\r\n",
+            "\n",
+            "msgctxt \"toolbar\"\n",
+            "msgid \"Open %s\"\n",
+            "msgstr \"existing\"\n",
+            "\t\r\n\r\n",
+            "#~ msgid \"obsolete\"\n",
+            "#~ msgstr \"old\""
+        );
+        let mut po = PoFile::parse(po_text).unwrap();
+        assert_eq!(po.to_text(), po_text);
+        assert_eq!(po.entries()[0].state(), State::Fuzzy);
+        assert_eq!(po.entries()[1].state(), State::Translated);
+        assert_eq!(po.entries()[2].state(), State::Obsolete);
+        po.entry_mut(0).set_machine_translation("開く %s");
+        assert_eq!(
+            po.to_text(),
+            po_text
+                .replace(
+                    "#= c-format, fuzzy",
+                    &format!("{MACHINE_COMMENT}\r\n#= c-format")
+                )
+                .replace("#| msgid \"Old\"\r\n", "")
+                .replace("msgstr\t\"\"", "msgstr \"開く %s\""),
+        );
+    }
+
+    #[test]
+    fn preserves_multiline_escapes_and_no_final_newline() {
+        let source = "msgid \"\\141\\x62\"\r\n\r\n\"\\303\"\r\n\"\\251\"\r\nmsgstr \"\"";
+        let mut po = PoFile::parse(source).unwrap();
+        assert_eq!(po.entries()[0].msgid(), "abé");
+        assert_eq!(po.to_text(), source);
+        po.entry_mut(0)
+            .set_machine_translation("日本語\n\"quoted\" \t\\\u{7}");
+        let output = po.to_text();
+        assert!(!output.ends_with('\n'));
+        assert!(output.contains("\\007"));
+        assert_eq!(
+            PoFile::parse(&output).unwrap().entries()[0].msgstr,
+            "日本語\n\"quoted\" \t\\\u{7}"
+        );
+    }
+
+    #[test]
+    fn accepts_gettext_whitespace_and_leading_zeros_in_plural_indices() {
+        let source =
+            "msgid \"item\"\nmsgid_plural \"items\"\nmsgstr [ 00 ] \"one\"\nmsgstr[1]\"many\"";
+        let po = PoFile::parse(source).unwrap();
+        assert_eq!(po.entries()[0].state(), State::Plural);
+        assert_eq!(po.to_text(), source);
+    }
+
+    #[test]
+    fn rejects_bad_escapes_trailing_junk_and_malformed_plurals() {
+        for malformed in [
+            "msgid \"\\q\"\nmsgstr \"\"",
+            "msgid \"x\\\"\nmsgstr \"\"",
+            "msgid \"x\" EXTRA\nmsgstr \"\"",
+            "msgid \"\\x0\"\nmsgstr \"\"",
+            "msgid \"x\"\nmsgstr[0] \"\"",
+            "msgid \"x\"\nmsgid_plural \"xs\"\nmsgstr \"\"",
+            "msgid \"x\"\nmsgid_plural \"xs\"\nmsgstr[0] \"\"\nmsgstr[2] \"\"",
+        ] {
+            let error = PoFile::parse(malformed).err().unwrap();
+            assert!(error.to_string().contains("line"), "{error}");
+        }
+    }
+
+    #[test]
+    fn preserves_empty_catalogs_and_whitespace_only_catalogs() {
+        for source in [
+            "",
+            "\u{feff}",
+            "\r\n\r\n",
+            " \t\r\n\t ",
+            "# trailing comment",
+        ] {
+            assert_eq!(PoFile::parse(source).unwrap().to_text(), source);
+        }
     }
 
     #[test]
