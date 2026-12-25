@@ -110,9 +110,21 @@ impl PoFile {
         &mut self.entries[index]
     }
 
+    fn header(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.state() == State::Header)
+            .map(|entry| entry.msgstr.as_str())
+    }
+
+    /// The charset that the header declares, if any.
+    pub fn charset(&self) -> Option<&str> {
+        let (_, charset) = self.header()?.split_once("charset=")?;
+        charset.split_ascii_whitespace().next()
+    }
+
     pub fn language(&self) -> Option<&str> {
-        let header = self.entries.iter().find(|e| e.state() == State::Header)?;
-        header.msgstr.lines().find_map(|line| {
+        self.header()?.lines().find_map(|line| {
             line.strip_prefix("Language:")
                 .map(str::trim)
                 .filter(|language| !language.is_empty())
@@ -162,7 +174,7 @@ enum Field {
 
 fn directive(line: &str) -> Option<(Field, &str)> {
     let line = line.trim_start();
-    let split = line.find([' ', '\t', '"', '['])?;
+    let split = line.find([' ', '\t', '"', '[']).unwrap_or(line.len());
     let rest = line[split..].trim_start();
     let field = match &line[..split] {
         "msgctxt" => Field::Context,
@@ -224,8 +236,12 @@ impl Entry {
             let (keyword, quoted) = directive(line)
                 .with_context(|| format!("expected a PO field at line {line_number}"))?;
             let mut decoded = Vec::new();
-            decode_quoted(quoted, &mut decoded)
-                .with_context(|| format!("invalid PO string at line {line_number}"))?;
+            // gettext also accepts a string that starts on the line after its keyword.
+            let mut has_string = !quoted.is_empty();
+            if has_string {
+                decode_quoted(quoted, &mut decoded)
+                    .with_context(|| format!("invalid PO string at line {line_number}"))?;
+            }
             at += 1;
             while at < entry.lines.len() {
                 let continuation = contents(&entry.lines[at]).trim_start();
@@ -238,8 +254,10 @@ impl Entry {
                 }
                 decode_quoted(continuation, &mut decoded)
                     .with_context(|| format!("invalid PO string at line {}", start + at))?;
+                has_string = true;
                 at += 1;
             }
+            ensure!(has_string, "missing PO string at line {line_number}");
             let decoded = String::from_utf8(decoded)
                 .ok()
                 .with_context(|| format!("PO string is not UTF-8 at line {line_number}"))?;
@@ -328,9 +346,7 @@ impl Entry {
                 let line = contents(line).trim_start();
                 line.strip_prefix("#,").or_else(|| line.strip_prefix("#="))
             })
-            .flat_map(|flags| flags.split(','))
-            .map(str::trim)
-            .filter(|flag| !flag.is_empty())
+            .flat_map(split_flags)
     }
 
     pub fn has_empty_translation(&self) -> bool {
@@ -396,32 +412,14 @@ impl Entry {
             if let Some(flags) = trimmed
                 .strip_prefix("#,")
                 .or_else(|| trimmed.strip_prefix("#="))
+                && split_flags(flags).any(|flag| flag == "fuzzy")
             {
-                let mut found_fuzzy = false;
-                let kept: Vec<_> = flags
-                    .split(',')
-                    .filter(|flag| {
-                        if flag.trim() == "fuzzy" {
-                            found_fuzzy = true;
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                if found_fuzzy {
-                    if kept.iter().all(|flag| flag.trim().is_empty()) {
-                        return false;
-                    }
-                    let start = contents(line).len() - trimmed.len();
-                    let kept = kept.join(",");
-                    let space = if kept.starts_with([' ', '\t']) {
-                        ""
-                    } else {
-                        " "
-                    };
-                    *line = format!("{}{space}{kept}{}", &line[..start + 2], ending(line));
+                let kept = without_fuzzy(flags);
+                if kept.is_empty() {
+                    return false;
                 }
+                let start = contents(line).len() - trimmed.len();
+                *line = format!("{} {kept}{}", &line[..start + 2], ending(line));
             }
             true
         });
@@ -433,17 +431,50 @@ impl Entry {
     }
 }
 
+fn is_flag_separator(c: char) -> bool {
+    c == ',' || c.is_ascii_whitespace()
+}
+
+/// Flags are separated by commas or whitespace, as in gettext.
+fn split_flags(flags: &str) -> impl Iterator<Item = &str> {
+    flags
+        .split(is_flag_separator)
+        .filter(|flag| !flag.is_empty())
+}
+
+/// Drop the fuzzy flags with the separators that follow them, keeping the other flags as written.
+fn without_fuzzy(flags: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = flags.trim_start_matches(is_flag_separator);
+    while !rest.is_empty() {
+        let end = rest.find(is_flag_separator).unwrap_or(rest.len());
+        let after = rest[end..].trim_start_matches(is_flag_separator);
+        if &rest[..end] != "fuzzy" {
+            kept.push_str(&rest[..rest.len() - after.len()]);
+        }
+        rest = after;
+    }
+    kept.trim_end_matches(is_flag_separator).to_owned()
+}
+
+/// Decode the adjacent quoted strings of one line.
 fn decode_quoted(quoted: &str, output: &mut Vec<u8>) -> Result<()> {
-    let mut bytes = quoted.trim_end().bytes().peekable();
+    let mut rest = quoted.trim();
+    ensure!(!rest.is_empty(), "expected opening quote");
+    while !rest.is_empty() {
+        rest = decode_string(rest, output)?.trim_start();
+    }
+    Ok(())
+}
+
+/// Decode one quoted string and return the text after its closing quote.
+fn decode_string<'a>(quoted: &'a str, output: &mut Vec<u8>) -> Result<&'a str> {
+    let mut bytes = quoted.bytes().peekable();
     ensure!(bytes.next() == Some(b'"'), "expected opening quote");
     while let Some(byte) = bytes.next() {
         match byte {
             b'"' => {
-                ensure!(
-                    bytes.next().is_none(),
-                    "unexpected text after closing quote"
-                );
-                return Ok(());
+                return Ok(&quoted[quoted.len() - bytes.len()..]);
             }
             b'\\' => {
                 let escaped = match bytes.next().context("incomplete PO escape")? {
@@ -687,6 +718,53 @@ msgstr "古い訳"
             PoFile::parse(&output).unwrap().entries()[0].msgstr,
             "日本語\n\"quoted\" \t\\\u{7}"
         );
+    }
+
+    #[test]
+    fn separates_flags_by_whitespace_like_gettext() {
+        for (flags, kept) in [
+            ("#, fuzzy c-format", "#, c-format"),
+            ("#, no-wrap fuzzy\tc-format", "#, no-wrap c-format"),
+            (
+                "#,fuzzy,c-format, range: 0..10",
+                "#, c-format, range: 0..10",
+            ),
+        ] {
+            let source = format!("{flags}\nmsgid \"A %s\"\nmsgstr \"B %s\"\n");
+            let mut po = PoFile::parse(&source).unwrap();
+            assert_eq!(po.entries()[0].state(), State::Fuzzy, "{flags}");
+            assert!(po.entries()[0].has_flag("c-format"), "{flags}");
+            po.entry_mut(0).set_machine_translation("C %s");
+            assert_eq!(
+                po.to_text(),
+                format!("{MACHINE_COMMENT}\n{kept}\nmsgid \"A %s\"\nmsgstr \"C %s\"\n")
+            );
+        }
+    }
+
+    #[test]
+    fn joins_adjacent_strings_and_strings_after_the_keyword_line() {
+        let source =
+            "msgid \"A\" \"B\\\"\"\"C\"\nmsgstr\n\"\" \"\"\n\nmsgid \"next\"\nmsgstr \"\"\n";
+        let mut po = PoFile::parse(source).unwrap();
+        assert_eq!(po.to_text(), source);
+        assert_eq!(po.entries()[0].msgid(), "AB\"C");
+        assert_eq!(po.entries()[0].state(), State::Untranslated);
+        po.entry_mut(0).set_machine_translation("訳");
+        assert_eq!(
+            po.to_text(),
+            format!(
+                "{MACHINE_COMMENT}\n{}",
+                source.replace("msgstr\n\"\" \"\"\n", "msgstr \"訳\"\n")
+            )
+        );
+        for malformed in [
+            "msgid\nmsgstr \"\"",
+            "msgid \"x\"\nmsgstr",
+            "msgid \"x\" \"y\nmsgstr \"\"",
+        ] {
+            assert!(PoFile::parse(malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]

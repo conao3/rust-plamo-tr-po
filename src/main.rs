@@ -6,7 +6,7 @@ mod placeholders;
 mod po;
 mod protect;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -344,6 +344,15 @@ fn load_catalogs(paths: &[PathBuf]) -> Result<Vec<Catalog>> {
         .collect()
 }
 
+/// Save every changed catalog even if one of them fails, then return the first error.
+fn save_changed(files: &mut [Catalog], changed: &mut BTreeSet<usize>) -> Result<()> {
+    let mut result = Ok(());
+    for index in std::mem::take(changed) {
+        result = result.and(files[index].save());
+    }
+    result
+}
+
 fn check_po_files(args: &CheckPoFilesArgs) -> Result<CheckPoFilesOutput> {
     let mut output = CheckPoFilesOutput {
         po_files: args
@@ -391,6 +400,16 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
     let mut order: Vec<(&'static str, Vec<String>)> = Vec::new();
     for (index, catalog) in files.iter().enumerate() {
         let file = &catalog.po;
+        if let Some(charset) = file.charset()
+            && !["UTF-8", "UTF8"]
+                .iter()
+                .any(|utf8| charset.eq_ignore_ascii_case(utf8))
+        {
+            return Err(target_error(format!(
+                "{} declares a charset other than UTF-8; convert it with `msgconv -t UTF-8`",
+                args.po_files[index].display()
+            )));
+        }
         let target = match (args.target_language, file.language()) {
             (Some(target), _) => target,
             (None, Some(language)) => parse_language(language).map_err(|_| {
@@ -529,7 +548,7 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
             }
             drop(sender);
 
-            let mut dirty = HashSet::new();
+            let mut dirty = BTreeSet::new();
             let mut last_save = Instant::now();
             let mut done = 0;
             for results in receiver {
@@ -549,20 +568,14 @@ fn translate_po_files(args: &TranslatePoFilesArgs) -> Result<TranslatePoFilesOut
                     }
                 }
                 if last_save.elapsed() >= Duration::from_secs(args.save_every) {
-                    for &index in &dirty {
-                        files[index].save()?;
-                    }
-                    dirty.clear();
+                    save_changed(&mut files, &mut dirty)?;
                     last_save = Instant::now();
                     eprintln!(
                         "{done}/{batch_count} batches into {target}; {translated} translated"
                     );
                 }
             }
-            for &index in &dirty {
-                files[index].save()?;
-            }
-            Ok(())
+            save_changed(&mut files, &mut dirty)
         })?;
     }
     output.translated_msgid_count = translated;
@@ -715,6 +728,28 @@ mod tests {
             translate_one_batch(&bad, &[(source, checks)], Format::Html).unwrap(),
             [None]
         );
+    }
+
+    #[test]
+    fn a_failed_save_does_not_discard_other_catalogs() {
+        let directory =
+            std::env::temp_dir().join(format!("plamo-tr-po-save-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let paths = ["edited.po", "other.po"].map(|name| directory.join(name));
+        for path in &paths {
+            std::fs::write(path, "msgid \"Test\"\nmsgstr \"\"\n").unwrap();
+        }
+        let mut files = load_catalogs(&paths).unwrap();
+        for file in &mut files {
+            file.po.entry_mut(0).set_machine_translation("テスト");
+        }
+        std::fs::write(&paths[0], "manual edit").unwrap();
+        let result = save_changed(&mut files, &mut BTreeSet::from([0, 1]));
+        let saved = paths.map(|path| std::fs::read_to_string(path).unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(format!("{:#}", result.unwrap_err()).contains("edited.po"));
+        assert_eq!(saved[0], "manual edit");
+        assert_eq!(saved[1], files[1].po.to_text());
     }
 
     #[test]

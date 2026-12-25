@@ -62,9 +62,9 @@ plamo-tr-po edits the files in place:
 - It translates untranslated entries, and fuzzy entries that it translated before. It gives each translation the translator comment `# Machine-translated by PLaMo Translate.` and removes the `fuzzy` flag and the previous msgid (`#|`).
 - A fuzzy entry without that comment is left for a person to review, even if the translation is empty. After you correct a machine translation by hand, remove the comment from the entry.
 - It translates each msgid once per target language, even when it appears under different contexts or in several files. Plural entries, obsolete entries, and headers are never sent for translation.
-- It keeps untouched entries, separators, line endings, and the original final newline (if any). PO files must be UTF-8.
+- It keeps untouched entries, separators, line endings, and the original final newline (if any). PO files must be UTF-8, and translation stops with an error if the header declares another charset, including the `CHARSET` template value.
 - It takes the target language from the `Language` header of each file unless you give `--target-language`.
-- It writes progress to stderr without logging the strings being translated. It saves each file atomically and refuses to overwrite a file if it detects edits made since the previous read or save. It saves every `--save-every` seconds, so an interrupted run keeps translations saved so far. It prints the summary to stdout when the run ends.
+- It writes progress to stderr without logging the strings being translated. It saves each file atomically and refuses to overwrite a file if it detects edits made since the previous read or save. It saves every `--save-every` seconds, so an interrupted run keeps translations saved so far. If one file cannot be saved, it still saves the others before it stops with an error. It prints the summary to stdout when the run ends.
 
 If a batch fails or returns the wrong number of results, plamo-tr-po retries the msgids one at a time. It also retries individual translations that fail validation, such as missing placeholders in entries marked `c-format`, `objc-format`, `python-format`, `php-format`, or `python-brace-format`. If the retry fails, it leaves the original entry unchanged.
 
@@ -96,7 +96,7 @@ Commands follow the AWS CLI grammar: `plamo-tr-po [global options] <command> <su
 |---|---|
 | 0 | Success. |
 | 252 | Invalid command or parameter, including a missing `--auth-file`. |
-| 254 | A PO file cannot be loaded, translation has no usable `Language` header, sign-in fails, or the check finds empty translations with `--fail-on-untranslated`. |
+| 254 | A PO file cannot be loaded, translation has no usable `Language` header or finds a charset other than UTF-8, sign-in fails, or the check finds empty translations with `--fail-on-untranslated`. |
 | 255 | Other failures, such as an unreadable auth file or a failed save. |
 
 ## Install

@@ -192,3 +192,20 @@ fn trailing_help_uses_the_command_grammar() {
     assert_eq!(output.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&output.stdout).contains("--fail-on-untranslated"));
 }
+
+#[test]
+fn translation_requires_a_utf8_charset_declaration() {
+    let fixture = Fixture::new();
+    for (charset, code) in [
+        ("UTF-8", 0),
+        ("utf-8", 0),
+        ("ISO-8859-1", 254),
+        ("CHARSET", 254),
+    ] {
+        let path = fixture.catalog(&format!(
+            "msgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset={charset}\\n\"\n\"Language: ja\\n\"\n\nmsgid \"Open\"\nmsgstr \"\"\n"
+        ));
+        let output = run("translate-po-files", &path, &["--dry-run"]);
+        assert_eq!(output.status.code(), Some(code), "{charset}");
+    }
+}

@@ -30,10 +30,11 @@ impl FormatChecks {
 
 /// Unnumbered conversions bind arguments in order. Explicitly indexed or
 /// named conversions may move, but only if their exact tokens are preserved.
+/// xgettext writes the C99 `<inttypes.h>` macros as `%<PRIu64>`.
 fn printf_signature(text: &str) -> (Vec<&str>, Vec<&str>) {
     static SPEC: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"%%|%(?:[1-9][0-9]*\$|\([^)]+\))?[-+ #0'I]*(?:\*(?:[1-9][0-9]*\$)?|[0-9]+)?(?:\.(?:\*(?:[1-9][0-9]*\$)?|[0-9]*))?(?:hh|ll|[hljztLq])?[diouxXfFeEgGaAcCsSpnrmbDOU@]",
+            r"%%|%(?:[1-9][0-9]*\$|\([^)]+\))?[-+ #0'I]*(?:\*(?:[1-9][0-9]*\$)?|[0-9]+)?(?:\.(?:\*(?:[1-9][0-9]*\$)?|[0-9]*))?(?:<PRI[diouxX](?:(?:LEAST|FAST)?(?:8|16|32|64)|MAX|PTR)>|(?:hh|ll|[hljztLq])?[diouxXfFeEgGaAcCsSpnrmbDOU@])",
         ).expect("valid printf regex")
     });
     let (ordered, mut indexed): (Vec<_>, Vec<_>) = SPEC
@@ -114,6 +115,21 @@ mod tests {
         assert!(checks.accepts("%1$s scored %2$d", "%2$d 点: %1$s"));
         assert!(checks.accepts("%(name)s: 50%%", "50%% は %(name)s"));
         assert!(!checks.accepts("%*.*f", "%f"));
+    }
+
+    #[test]
+    fn protects_inttypes_macros() {
+        let checks = FormatChecks {
+            printf: true,
+            braces: false,
+        };
+        assert!(checks.accepts("Copied %<PRIu64> bytes", "%<PRIu64> バイトをコピー"));
+        assert!(!checks.accepts("Copied %<PRIu64> bytes", "バイトをコピー"));
+        assert!(!checks.accepts(
+            "%<PRIuMAX> of %5<PRIdLEAST32>",
+            "%5<PRIdLEAST32> / %<PRIuMAX>"
+        ));
+        assert!(checks.accepts("%1$<PRIuPTR> of %2$s", "%2$s の %1$<PRIuPTR>"));
     }
 
     #[test]
