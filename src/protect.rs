@@ -84,12 +84,18 @@ pub fn protect(text: &str) -> Protected {
         }
         prefix = format!("<x-plamo-{nonce}-");
     }
+    // Without a closing tag no element ends, and looking for the end of each
+    // one would take quadratic time.
+    let has_closing_tag = text.contains("</");
     let mut at = 0;
     while let Some(offset) = text[at..].find('<') {
         let position = at + offset;
         masked.push_str(&text[at..position]);
         let protected_end = match tag_name_at(text, position) {
-            Some((tag, false)) if PROTECTED.iter().any(|name| name.eq_ignore_ascii_case(tag)) => {
+            Some((tag, false))
+                if has_closing_tag
+                    && PROTECTED.iter().any(|name| name.eq_ignore_ascii_case(tag)) =>
+            {
                 element_end(text, position, tag)
             }
             _ => None,
@@ -182,5 +188,7 @@ mod tests {
             protected.text,
             r#"See <a href="x.html">Files</a> and <code>open"#
         );
+        let unclosed = "<code>".repeat(3);
+        assert_eq!(protect(&unclosed).text, unclosed);
     }
 }

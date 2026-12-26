@@ -102,16 +102,9 @@ fn check_reports_counts_and_optional_error_without_mutating_source() {
     assert_eq!(report["FuzzyEntryCount"], 2);
     assert_eq!(report["PluralEntryCount"], 1);
     assert_eq!(report["ObsoleteBlockCount"], 1);
-    assert_eq!(
-        report,
-        json(&run("check-po-files", &path, &["--fail-on-untranslated"]))
-    );
-    assert_eq!(
-        run("check-po-files", &path, &["--fail-on-untranslated"])
-            .status
-            .code(),
-        Some(254)
-    );
+    let failed = run("check-po-files", &path, &["--fail-on-untranslated"]);
+    assert_eq!(report, json(&failed));
+    assert_eq!(failed.status.code(), Some(254));
     assert_eq!(fs::read_to_string(path).unwrap(), text);
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
 }
@@ -196,16 +189,16 @@ fn trailing_help_uses_the_command_grammar() {
 #[test]
 fn translation_requires_a_utf8_charset_declaration() {
     let fixture = Fixture::new();
-    for (charset, code) in [
-        ("UTF-8", 0),
-        ("utf-8", 0),
-        ("ISO-8859-1", 254),
-        ("CHARSET", 254),
+    for (content_type, code) in [
+        ("Content-Type: text/plain; charset=UTF-8; format=flowed", 0),
+        ("Content-Type: text/plain; charset=utf8", 0),
+        ("Content-Type: text/plain; Charset=ISO-8859-1", 254),
+        ("Content-Type: text/plain; charset=CHARSET", 254),
     ] {
         let path = fixture.catalog(&format!(
-            "msgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset={charset}\\n\"\n\"Language: ja\\n\"\n\nmsgid \"Open\"\nmsgstr \"\"\n"
+            "msgid \"\"\nmsgstr \"\"\n\"{content_type}\\n\"\n\"Language: ja\\n\"\n\nmsgid \"Open\"\nmsgstr \"\"\n"
         ));
         let output = run("translate-po-files", &path, &["--dry-run"]);
-        assert_eq!(output.status.code(), Some(code), "{charset}");
+        assert_eq!(output.status.code(), Some(code), "{content_type}");
     }
 }

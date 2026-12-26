@@ -11,31 +11,22 @@ pub enum OutputFormat {
     Table,
 }
 
-pub struct Response {
-    pub value: Value,
-    pub text: Option<String>,
-}
-
-pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<String> {
-    let value = response.value;
+pub fn render(title: &str, value: &Value, format: OutputFormat) -> Result<String> {
     Ok(match format {
         OutputFormat::Json => {
             let mut out =
-                serde_json::to_string_pretty(&value).map_err(|error| other(error.to_string()))?;
+                serde_json::to_string_pretty(value).map_err(|error| other(error.to_string()))?;
             out.push('\n');
             out
         }
-        OutputFormat::Text => match response.text {
-            Some(text) => text,
-            None => {
-                let mut out = String::new();
-                text(&value, None, &mut out);
-                out
-            }
-        },
+        OutputFormat::Text => {
+            let mut out = String::new();
+            text(value, None, &mut out);
+            out
+        }
         OutputFormat::Table => {
             let mut out = String::new();
-            table(title, &value, &mut out);
+            table(title, value, &mut out);
             out
         }
     })
@@ -215,6 +206,12 @@ mod tests {
     fn table_aligns_wide_characters() {
         let mut out = String::new();
         table("Review", &json!({"Body": "本文\nab"}), &mut out);
+        let row = |text: &str| out.lines().position(|line| line.contains(text));
+        let (wide, narrow) = (row("本文"), row("ab"));
+        assert!(
+            wide.is_some() && narrow.is_some() && wide != narrow,
+            "{out}"
+        );
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
     }

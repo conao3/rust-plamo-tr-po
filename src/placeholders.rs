@@ -48,8 +48,12 @@ fn printf_signature(text: &str) -> (Vec<&str>, Vec<&str>) {
     (ordered, indexed)
 }
 
+/// Starts of Python replacement fields that take the next positional argument.
+const AUTOMATIC: [&str; 3] = ["{}", "{:", "{!"];
+
 /// Handle Python replacement fields and escaped braces, including nested
-/// format specifiers. Keep auto-numbered arguments in order.
+/// format specifiers. Keep auto-numbered arguments in order, including those
+/// of a field nested in the format specifier of a named field.
 fn brace_signature(text: &str) -> Option<(Vec<&str>, Vec<&str>)> {
     let mut ordered = Vec::new();
     let mut indexed = Vec::new();
@@ -87,7 +91,11 @@ fn brace_signature(text: &str) -> Option<(Vec<&str>, Vec<&str>)> {
                     return None;
                 }
                 let token = &text[start..at];
-                if matches!(bytes[start + 1], b'}' | b':' | b'!') || token[1..].contains("{}") {
+                let nested = token[1..].replace("{{", "");
+                if AUTOMATIC
+                    .iter()
+                    .any(|field| token.starts_with(field) || nested.contains(field))
+                {
                     ordered.push(token);
                 } else {
                     indexed.push(token);
@@ -141,6 +149,13 @@ mod tests {
         assert!(!checks.accepts("Hello {}", "こんにちは"));
         assert!(!checks.accepts("{!r} {:d}", "{:d} {!r}"));
         assert!(checks.accepts("{name}: {total:{width}}", "{total:{width}} : {name}"));
+        for nested in ["{}", "{:d}", "{!s}"] {
+            let (a, b) = (format!("{{a:{nested}}}"), format!("{{b:{nested}}}"));
+            assert!(checks.accepts(&format!("{a} {b}"), &format!("{a}{b}")));
+            assert!(!checks.accepts(&format!("{a} {b}"), &format!("{b} {a}")));
+        }
+        assert!(checks.accepts("{a:{w:d}} {b:{w!s}}", "{b:{w!s}} {a:{w:d}}"));
+        assert!(checks.accepts("{a:{{:}}} {b}", "{b} {a:{{:}}}"));
         assert!(!checks.accepts("{{x}} {name}", "{x} {name}"));
         assert!(!checks.accepts("{name}", "{name"));
     }

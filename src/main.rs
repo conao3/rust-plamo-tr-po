@@ -22,7 +22,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::catalog::Catalog;
-use crate::output::{OutputFormat, Response};
+use crate::output::OutputFormat;
 use crate::placeholders::FormatChecks;
 use crate::po::State;
 use crate::protect::{Protected, protect};
@@ -107,7 +107,7 @@ struct TranslatePoFilesArgs {
     #[arg(long, default_value_t = 20)]
     batch_size: usize,
 
-    /// Upper bound on the characters sent in one request
+    /// Upper bound on the characters sent in one request; a longer msgid is sent whole in its own request
     #[arg(long, default_value_t = 4000)]
     batch_chars: usize,
 
@@ -203,20 +203,61 @@ struct Pending {
     checks: FormatChecks,
 }
 
-fn tag_signature(text: &str) -> Vec<&str> {
+fn tags(text: &str) -> impl Iterator<Item = &str> {
     static TAG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"</?[A-Za-z][A-Za-z0-9:-]*(?:[^<'">]|"[^"]*"|'[^']*')*>"#)
             .expect("valid tag regex")
     });
-    let mut tags: Vec<&str> = TAG.find_iter(text).map(|tag| tag.as_str()).collect();
+    TAG.find_iter(text).map(|tag| tag.as_str())
+}
+
+fn tag_signature(text: &str) -> Vec<&str> {
+    let mut tags: Vec<&str> = tags(text).collect();
     tags.sort();
     tags
+}
+
+/// Elements that HTML closes implicitly at the end of their parent.
+const OPTIONAL_END: &[&str] = &[
+    "body", "caption", "colgroup", "dd", "dt", "head", "html", "li", "optgroup", "option", "p",
+    "rp", "rt", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
+
+/// Whether an element is closed only after an element around it, as in
+/// `<b><i>x</b></i>`. Fragments with unpaired tags are not crossed.
+fn has_crossed_tags(text: &str) -> bool {
+    let mut open: Vec<String> = Vec::new();
+    let mut cut: Vec<String> = Vec::new();
+    for tag in tags(text) {
+        let closing = tag.starts_with("</");
+        let name = tag.trim_start_matches(['<', '/']);
+        let end = name
+            .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, ':' | '-'))
+            .unwrap_or(name.len());
+        let name = name[..end].to_ascii_lowercase();
+        if !closing {
+            if !tag.ends_with("/>") {
+                open.push(name);
+            }
+        } else if let Some(position) = open.iter().rposition(|opened| *opened == name) {
+            cut.extend(
+                open.drain(position..)
+                    .skip(1)
+                    .filter(|inner| !OPTIONAL_END.contains(&inner.as_str())),
+            );
+        } else if cut.contains(&name) {
+            return true;
+        }
+    }
+    false
 }
 
 fn acceptable(source: &str, translation: &str, format: Format) -> bool {
     !translation.trim().is_empty()
         && !translation.contains('\0')
-        && (format == Format::Plain || tag_signature(source) == tag_signature(translation))
+        && (format == Format::Plain
+            || (tag_signature(source) == tag_signature(translation)
+                && (!has_crossed_tags(translation) || has_crossed_tags(source))))
 }
 
 fn preserve_edge_whitespace(source: &str, translation: &str) -> String {
@@ -633,10 +674,7 @@ fn run() -> error::Result<()> {
             ("CheckPoFiles", to_value(&summary)?, untranslated)
         }
     };
-    print!(
-        "{}",
-        output::render(title, Response { value, text: None }, cli.output)?
-    );
+    print!("{}", output::render(title, &value, cli.output)?);
     if untranslated != 0 {
         return Err(error::target(format!(
             "{untranslated} active entries have empty translations"
@@ -683,6 +721,24 @@ mod tests {
         assert!(!acceptable("<b>x</b>", "エックス", Format::Html));
         assert!(acceptable("<b>x</b>", "エックス", Format::Plain));
         assert!(!acceptable("x", "  ", Format::Plain));
+    }
+
+    #[test]
+    fn rejects_crossed_tags_but_keeps_movable_and_partial_markup() {
+        let accepts = |source, translation| acceptable(source, translation, Format::Html);
+        assert!(!accepts("<b><i>x</i></b>", "<b><i>x</b></i>"));
+        assert!(!accepts("<p><B>x</b></p>", "<p><B>x</p></b>"));
+        for (source, translation) in [
+            ("<b>a</b><i>b</i>", "<i>b</i><b>a</b>"),
+            ("<b><i>x</i></b>", "<i><b>x</b></i>"),
+            ("<b>a<br>b<img/></b>", "<b>b<img/>a<br></b>"),
+            ("<ul><li>a<li>b</ul>", "<ul><li>b<li>a</ul>"),
+            ("</li><ul><li>a</ul>", "<ul><li>a</ul></li>"),
+            ("</b> x <i>", "<i> x </b>"),
+            ("<b><i>x</b></i>", "<b><i>y</b></i>"),
+        ] {
+            assert!(accepts(source, translation), "{translation}");
+        }
     }
 
     #[test]
@@ -757,6 +813,8 @@ mod tests {
         let texts: Vec<String> = ["aaaa", "bb", "cccc", "d", "e"].map(String::from).into();
         let sizes: Vec<usize> = batches(texts, 3, 6).iter().map(Vec::len).collect();
         assert_eq!(sizes, [2, 3]);
+        let texts = ["a", "bbbb", "c"].map(String::from);
+        assert_eq!(batches(texts.to_vec(), 20, 3), texts.map(|text| vec![text]));
     }
 
     #[test]

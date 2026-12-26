@@ -2,8 +2,10 @@
 
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
 
 pub const MACHINE_COMMENT: &str = "# Machine-translated by PLaMo Translate.";
 
@@ -117,10 +119,23 @@ impl PoFile {
             .map(|entry| entry.msgstr.as_str())
     }
 
-    /// The charset that the header declares, if any.
+    /// The charset parameter of the Content-Type header, if any.
     pub fn charset(&self) -> Option<&str> {
-        let (_, charset) = self.header()?.split_once("charset=")?;
-        charset.split_ascii_whitespace().next()
+        // The first alternative skips quoted values of other parameters.
+        static CHARSET: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)"[^"]*"|(?:^|[;\s])charset\s*=\s*(?:"([^"]*)"|([^;\s]*))"#)
+                .expect("valid charset regex")
+        });
+        let content_type = self.header()?.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("Content-Type")
+                .then_some(value)
+        })?;
+        CHARSET
+            .captures_iter(content_type)
+            .find_map(|found| found.get(1).or(found.get(2)))
+            .map(|charset| charset.as_str())
     }
 
     pub fn language(&self) -> Option<&str> {
@@ -810,5 +825,28 @@ msgstr "古い訳"
         let crlf = SAMPLE.replace('\n', "\r\n");
         let po = PoFile::parse(&crlf).unwrap();
         assert_eq!(po.to_text(), crlf);
+    }
+
+    #[test]
+    fn reads_the_charset_parameter_of_content_type_only() {
+        for (header, charset) in [
+            ("Content-Type: text/plain; charset=UTF-8", Some("UTF-8")),
+            (
+                "content-type: text/plain; Charset= utf-8; x=y",
+                Some("utf-8"),
+            ),
+            (
+                r#"Content-Type: text/plain; charset=\"UTF-8\""#,
+                Some("UTF-8"),
+            ),
+            ("Content-Type: text/plain charset=EUC-JP", Some("EUC-JP")),
+            ("Content-Type: text/plain; charset=", Some("")),
+            (r#"Content-Type: text/plain; name=\"; charset=x\""#, None),
+            ("Content-Type: text/plain", None),
+            ("X-Note: charset=EUC-JP", None),
+        ] {
+            let text = format!("msgid \"\"\nmsgstr \"{header}\\n\"\n");
+            assert_eq!(PoFile::parse(&text).unwrap().charset(), charset, "{header}");
+        }
     }
 }

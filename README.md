@@ -75,9 +75,9 @@ If a batch fails or returns the wrong number of results, plamo-tr-po retries the
 | `--po-files <PATH>...` | PO files to translate in place (space-separated). Required. |
 | `--source-language <LANG>` | Source language of the msgids. PLaMo Translate detects it when you omit it. |
 | `--target-language <LANG>` | Target language. Defaults to the `Language` header. |
-| `--format <plain\|html>` | Markup of the msgids. With `html`, plamo-tr-po sends the contents of `code`, `kbd`, `pre`, `samp`, and `var` elements as placeholders and keeps them as they are, and rejects a translation that changes the other tags. |
+| `--format <plain\|html>` | Markup of the msgids. With `html`, plamo-tr-po sends the contents of `code`, `kbd`, `pre`, `samp`, and `var` elements as placeholders and keeps them as they are, and rejects a translation that changes or crosses the other tags. |
 | `--skip-context <REGEX>` | Leave entries untranslated when an extracted comment (`#.`) matches, such as `<pre>` for code blocks that po4a extracts. |
-| `--batch-size`, `--batch-chars` | How many msgids and characters go into 1 request (20 and 4000). |
+| `--batch-size`, `--batch-chars` | How many msgids and characters go into 1 request (20 and 4000). A msgid longer than `--batch-chars` is sent whole in its own request. |
 | `--jobs` | Requests in flight (4). |
 | `--limit <N>` | Stop after N distinct msgids per run. A zero limit reports the plan without signing in or writing files. |
 | `--save-every <SECONDS>` | Interval between saves (60). |
