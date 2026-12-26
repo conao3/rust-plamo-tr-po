@@ -1,0 +1,34 @@
+{
+  "base": "980337aac1d5da652363b2cd0ed128680f678743",
+  "environment": "Codex Cloud x86_64 Linux, rustc and cargo 1.101.0",
+  "command": "cargo test --locked --offline",
+  "clock": "Python monotonic_ns around each subprocess, dependencies fetched, first run with empty target",
+  "wall_ns": [
+    47313441867,
+    244564138,
+    223637146,
+    244720048,
+    199381456,
+    254855219,
+    299898945,
+    227517469,
+    300954991,
+    345581980
+  ],
+  "warm_median_ns": 244720048,
+  "exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "unit_passed_per_run": 30,
+  "integration_passed_per_run": 7,
+  "observed_flakes": []
+}

@@ -1,0 +1,145 @@
+Binary only. No exported library. Values support file:// expansion. Operations accept trailing help.
+Exit codes: 0 success, 252 parameter, 254 target, 255 other.
+stdout carries reports. Progress and errors go to stderr.
+Fill gettext PO files with translations from PLaMo Translate
+
+Usage: plamo-tr-po [OPTIONS] <COMMAND>
+
+Commands:
+  po-file  Translate the entries of gettext PO files
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+Translate the entries of gettext PO files
+
+Usage: plamo-tr-po po-file [OPTIONS] <COMMAND>
+
+Commands:
+  translate-po-files  Translate untranslated entries, and fuzzy entries that carry the machine translation comment, in place. Fuzzy entries without the comment hold a human translation and are left for a person to review. Progress goes to stderr
+  check-po-files      Validate and count entries without signing in, translating, or writing files
+  help                Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+Validate and count entries without signing in, translating, or writing files
+
+Usage: plamo-tr-po po-file check-po-files [OPTIONS] --po-files <PO_FILES>...
+
+Options:
+      --po-files <PO_FILES>...  PO files to check (space-separated)
+      --fail-on-untranslated    Return an error if any active entry has an empty translation, including a plural form
+  -h, --help                    Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+Translate untranslated entries, and fuzzy entries that carry the machine translation comment, in place. Fuzzy entries without the comment hold a human translation and are left for a person to review. Progress goes to stderr
+
+Usage: plamo-tr-po po-file translate-po-files [OPTIONS] --po-files <PO_FILES>...
+
+Options:
+      --po-files <PO_FILES>...
+          PO files to translate in place (space-separated)
+      --source-language <SOURCE_LANGUAGE>
+          Source language of the msgids (auto-detected when omitted)
+      --target-language <TARGET_LANGUAGE>
+          Target language (the Language header of each file when omitted)
+      --format <FORMAT>
+          Markup of the msgids. With html, the contents of code, kbd, pre, samp, and var elements are not translated, and a translation that changes the tags is rejected [default: plain] [possible values: plain, html]
+      --batch-size <BATCH_SIZE>
+          Number of msgids sent in one request [default: 20]
+      --batch-chars <BATCH_CHARS>
+          Upper bound on the characters sent in one request [default: 4000]
+      --jobs <JOBS>
+          Number of requests in flight [default: 4]
+      --limit <LIMIT>
+          Translate at most this many distinct msgids, then stop
+      --save-every <SAVE_EVERY>
+          Write the files after this many seconds of work, and at the end [default: 60]
+      --auth-file <AUTH_FILE>
+          JSON file with the apiKey and refreshToken of a PLaMo Translate login [env: PLAMO_AUTH_FILE=]
+      --skip-context <REGEX>
+          Leave entries untranslated when one of their extracted comments (`#.`) matches this regular expression, such as `<pre>` for code examples
+      --dry-run
+          Only report how many entries would be translated
+      --no-dry-run
+          Turn off --dry-run
+  -h, --help
+          Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+JSON report fields (PascalCase)
+struct CheckPoFilesOutput {
+    PoFiles: Vec<String>,
+    TranslatedEntryCount: usize,
+    UntranslatedEntryCount: usize,
+    FuzzyEntryCount: usize,
+    PluralEntryCount: usize,
+    ObsoleteBlockCount: usize,
+}
+struct TranslatePoFilesOutput {
+    PoFiles: Vec<String>,
+    DryRun: bool,
+    PendingMsgidCount: usize,
+    PendingEntryCount: usize,
+    SkippedEntryCount: usize,
+    HumanFuzzyEntryCount: usize,
+    TranslatedMsgidCount: usize,
+    RejectedMsgidCount: usize,
+}
+
+Internal pub declarations in private modules
+src/catalog.rs:11:pub struct Catalog {
+src/catalog.rs:12:    pub path: PathBuf,
+src/catalog.rs:13:    pub po: PoFile,
+src/catalog.rs:18:    pub fn open(path: &Path) -> Result<Self> {
+src/catalog.rs:26:    pub fn save(&mut self) -> Result<()> {
+src/error.rs:4:pub enum Error {
+src/error.rs:11:    pub fn exit_code(&self) -> i32 {
+src/error.rs:19:    pub fn message(&self) -> &str {
+src/error.rs:32:pub type Result<T> = std::result::Result<T, Error>;
+src/error.rs:34:pub fn parameter(message: impl Into<String>) -> Error {
+src/error.rs:38:pub fn target(message: impl Into<String>) -> Error {
+src/error.rs:42:pub fn other(message: impl Into<String>) -> Error {
+src/grammar.rs:42:pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
+src/output.rs:8:pub enum OutputFormat {
+src/output.rs:14:pub struct Response {
+src/output.rs:15:    pub value: Value,
+src/output.rs:16:    pub text: Option<String>,
+src/output.rs:19:pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<String> {
+src/placeholders.rs:10:pub struct FormatChecks {
+src/placeholders.rs:16:    pub fn include(&mut self, entry: &Entry) {
+src/placeholders.rs:23:    pub fn accepts(self, source: &str, translated: &str) -> bool {
+src/po.rs:8:pub const MACHINE_COMMENT: &str = "# Machine-translated by PLaMo Translate.";
+src/po.rs:10:pub struct PoFile {
+src/po.rs:21:pub struct Entry {
+src/po.rs:30:pub enum State {
+src/po.rs:41:    pub fn parse(text: &str) -> Result<Self> {
+src/po.rs:105:    pub fn entries(&self) -> &[Entry] {
+src/po.rs:109:    pub fn entry_mut(&mut self, index: usize) -> &mut Entry {
+src/po.rs:121:    pub fn charset(&self) -> Option<&str> {
+src/po.rs:126:    pub fn language(&self) -> Option<&str> {
+src/po.rs:134:    pub fn to_text(&self) -> String {
+src/po.rs:338:    pub fn msgid(&self) -> &str {
+src/po.rs:352:    pub fn has_empty_translation(&self) -> bool {
+src/po.rs:360:    pub fn has_flag(&self, flag: &str) -> bool {
+src/po.rs:365:    pub fn extracted_comments(&self) -> impl Iterator<Item = &str> {
+src/po.rs:372:    pub fn is_machine_translated(&self) -> bool {
+src/po.rs:378:    pub fn state(&self) -> State {
+src/po.rs:384:    pub fn set_machine_translation(&mut self, translation: &str) {
+src/protect.rs:8:pub struct Protected {
+src/protect.rs:9:    pub text: String,
+src/protect.rs:77:pub fn protect(text: &str) -> Protected {
+src/protect.rs:120:    pub fn restore(&self, translation: &str) -> Option<String> {

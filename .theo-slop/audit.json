@@ -1,0 +1,72 @@
+{
+  "base": "980337aac1d5da652363b2cd0ed128680f678743",
+  "stage": 1,
+  "files": [
+    "src/catalog.rs",
+    "src/error.rs",
+    "src/grammar.rs",
+    "src/main.rs",
+    "src/output.rs",
+    "src/placeholders.rs",
+    "src/po.rs",
+    "src/protect.rs",
+    "tests/cli.rs"
+  ],
+  "findings": [
+    {
+      "id": 1,
+      "category": "Bug",
+      "location": "src/po.rs:121-123",
+      "detail": "Charset detection only matches literal lowercase charset= anywhere in the header. A dry run with Language set to ja and Content-Type set to text/plain; Charset=ISO-8859-1 exits 0 instead of 254. Parse the Content-Type parameters case-insensitively and isolate the value from following parameters."
+    },
+    {
+      "id": 2,
+      "category": "Bug",
+      "location": "src/main.rs:306-319",
+      "detail": "The batch limit only flushes a nonempty batch. An isolated call with one abcd string, size 20 and character cap 3 returns a four-character request. Reject oversized items before submission or explicitly define a soft cap."
+    },
+    {
+      "id": 3,
+      "category": "Bug",
+      "location": "src/placeholders.rs:90",
+      "detail": "Nested automatic fields with format specs escape the order check. For Python, `{a:{:d}} {b:{:d}}` and `{b:{:d}} {a:{:d}}` sort to identical signatures, but widths 1 and 4 bind to different names. Recognize automatic fields recursively."
+    },
+    {
+      "id": 4,
+      "category": "Validation gap",
+      "location": "src/main.rs:206-220",
+      "detail": "Sorting tags allows crossed nesting. The source `<b><i>x</i></b>` and result `<b><i>x</b></i>` compare equal. Check nesting separately while allowing whole elements to move."
+    },
+    {
+      "id": 5,
+      "category": "Weak assertion",
+      "location": "src/output.rs:215-219",
+      "detail": "The width test passes on zero or one output line because windows(2) is empty. Assert that both expected body lines exist before comparing widths. Unequal widths can still fail this test."
+    },
+    {
+      "id": 6,
+      "category": "Duplicate execution",
+      "location": "tests/cli.rs:105-114",
+      "detail": "The same failing check runs twice on one fixture. Use the same Output for JSON and exit status to verify both properties together."
+    },
+    {
+      "id": 7,
+      "category": "Unused path and wrapper",
+      "location": "src/output.rs:14-34, src/main.rs:638",
+      "detail": "The only Response constructor supplies text=None. The custom text override has no caller. Passing Value directly would retain all current formats."
+    },
+    {
+      "id": 8,
+      "category": "Duplicate logic",
+      "location": "src/po.rs:342-349,412-415",
+      "detail": "Flag inspection and fuzzy removal recognize #, and #= independently. Share prefix recognition so the reader and writer accept the same markers."
+    },
+    {
+      "id": 9,
+      "category": "Duplicate logic",
+      "location": "src/main.rs:356-365,386-396",
+      "detail": "Both operations construct PoFiles with the same path display conversion. A shared conversion would keep both reports consistent."
+    }
+  ],
+  "negative_checks": "No unconditional passes, slow fixed sleeps, victim sleeps or comments that merely restate code. Error constructors convert inputs and preserve distinct exit categories."
+}
