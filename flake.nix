@@ -26,7 +26,7 @@
             src = pkgs.lib.cleanSource ./.;
             cargoLock = {
               lockFile = ./Cargo.lock;
-              outputHashes."plamo-tr-0.1.0" = "sha256-dzicgmb66p0FONtfZxm/63A+T+bJi/hxPHOAylPn27I=";
+              outputHashes."plamo-tr-0.1.0" = "sha256-k91zPhdC8hM+MnIillIOgdW5xqF8OxkGv3H7y/H531M=";
             };
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.aws-lc ];
